@@ -15,15 +15,20 @@
   aside { overflow: auto; min-height: 0; display: grid; align-content: start; gap: .4rem; }
   .grid { display: grid; grid-template: repeat(2, minmax(0, 1fr)) / repeat(2, minmax(0, 1fr)); gap: .5rem; min-height: 0; }
   figure { margin: 0; min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); background: #202830; }
-  figcaption { padding: .2rem .45rem; }
+  figcaption { padding: .2rem .45rem; display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
   canvas { display: block; width: 100%; background: #000; }
-  [hidden] { display: none; }
+  [hidden] { display: none !important; }
   .view { touch-action: none; cursor: crosshair; height: 100%; object-fit: contain; }
+  .empty { display: grid; place-items: center; height: 100%; background: #000; color: #8fa0ad; user-select: none; }
+  .tabs { display: flex; flex-wrap: wrap; gap: .25rem; }
+  .tab { font-size: .8rem; padding: .08rem .4rem; background: #14191f; color: #c1ccd6; border: 1px solid #4a5966; border-radius: 4px; }
+  .tab.active { background: #8ee0d6; color: #142525; border-color: #8ee0d6; font-weight: bold; }
   .grid.pan-mode .view { cursor: grab; }
   .grid.panning .view { cursor: grabbing; }
   #preview { width: auto; max-width: 100%; height: auto; }
   input, select, button { font: inherit; padding: .22rem; border: 1px solid #61717d; border-radius: 4px; }
   input[type=number] { width: 3.2em; }
+  #panelName { width: 9em; }
   .tone-grid { display: grid; grid-template-columns: auto 1fr 1fr; gap: .22rem .45rem; align-items: center; }
   .tone-grid input { width: 100%; min-width: 0; margin: 0; }
   .tone-grid label { display: flex; align-items: center; }
@@ -45,20 +50,21 @@
 </style>
 <header class="controls">
   <h1>顕微鏡 TIFF パネル</h1>
+  <button id="selectFolder" type="button">フォルダを選択…</button>
+  <small id="currentFolder"></small>
   <label>撮影セット <select id="group"></select></label>
   <label>設定を読み込む <input type="file" id="recipe" accept=".json,application/json"></label>
   <label>拡大率 <input id="zoom" type="number" min="100" max="800" step="1" value="100"> %</label>
   <button id="focusRoi" type="button">枠を中央に</button>
   <button id="resetZoom" type="button">全体表示</button>
   <label title="Shift を押しながらドラッグでも移動できます"><input id="panMode" type="checkbox"> 視野を移動</label>
-  <details id="skipped" hidden><summary>除外したセット</summary><ul></ul></details>
 </header>
 <main>
   <div class="grid" id="views">
-    <figure><figcaption>DIC</figcaption><canvas class="view" id="dic" aria-label="DIC の全視野"></canvas></figure>
-    <figure><figcaption>V（Red）</figcaption><canvas class="view" id="red" aria-label="V の全視野"></canvas></figure>
-    <figure><figcaption>R（Green）</figcaption><canvas class="view" id="green" aria-label="R の全視野"></canvas></figure>
-    <figure><figcaption>Merge</figcaption><canvas class="view" id="merge" aria-label="Merge の全視野"></canvas></figure>
+    <figure><figcaption><span>DIC</span><span class="tabs" id="dicTabs"></span></figcaption><canvas class="view" id="dic" aria-label="DIC の全視野"></canvas><div class="empty" id="dicEmpty" hidden>画像なし</div></figure>
+    <figure><figcaption><span>V（Red）</span><span class="tabs" id="redTabs"></span></figcaption><canvas class="view" id="red" aria-label="V の全視野"></canvas><div class="empty" id="redEmpty" hidden>画像なし</div></figure>
+    <figure><figcaption><span>R（Green）</span><span class="tabs" id="greenTabs"></span></figcaption><canvas class="view" id="green" aria-label="R の全視野"></canvas><div class="empty" id="greenEmpty" hidden>画像なし</div></figure>
+    <figure><figcaption><span>Merge</span></figcaption><canvas class="view" id="merge" aria-label="Merge の全視野"></canvas><div class="empty" id="mergeEmpty" hidden>画像なし</div></figure>
   </div>
   <aside>
 <section>
@@ -101,6 +107,10 @@
   <h2>書き出しプレビュー（横1列）</h2>
   <canvas id="preview" aria-label="ラベルなしの4枚組プレビュー" hidden></canvas>
   <p id="status" role="status"></p>
+  <div class="controls">
+    <label>保存名 panel-<input id="panelName" type="text" placeholder="X"></label>
+    <small>.png / .tif / .json</small>
+  </div>
   <button id="export" disabled>PNG・TIFF・設定 JSON を保存</button>
 </section>
   </aside>
@@ -113,12 +123,46 @@
   const roiFields = ["x", "y", "width", "height"];
   const byId = id => document.getElementById(id);
   const number = id => byId(id).valueAsNumber;
+  let groupFiles = {};
+  let selectedIndices = {dic: 0, red: 0, green: 0};
   let sources = null;
   const adjusted = new Map();
   let imageRequest = 0;
   let candidate = null;
   let drag = null;
   const view = {zoom: 1, x: 0, y: 0};
+
+  function referenceSource() {
+    return sources && (sources.dic || sources.red || sources.green);
+  }
+
+  function renderTabs(group) {
+    for (const c of channels) {
+      const files = groupFiles[group]?.[c] || [];
+      const container = byId(c + "Tabs");
+      container.replaceChildren();
+      if (files.length <= 1) continue;
+      files.forEach((path, index) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "tab" + (index === (selectedIndices[c] || 0) ? " active" : "");
+        button.textContent = path.split("/").pop();
+        button.title = path;
+        button.addEventListener("click", () => {
+          if (selectedIndices[c] === index) return;
+          selectedIndices[c] = index;
+          if (c !== "dic") clearCandidate();
+          renderTabs(group);
+          refresh();
+        });
+        container.append(button);
+      });
+    }
+  }
+
+  function updateSuggestButton(group) {
+    byId("suggest").disabled = !Boolean(groupFiles[group]?.red?.length && groupFiles[group]?.green?.length);
+  }
 
   for (const channel of channels) {
     const controls = document.createElement("span");
@@ -146,6 +190,8 @@
   function settings() {
     return {
       group: byId("group").value,
+      name: byId("panelName").value.trim(),
+      selected: {...selectedIndices},
       roi: roiFields.map(number),
       offsets: {red: [number("redX"), number("redY")], green: [number("greenX"), number("greenY")]},
       levels: Object.fromEntries(channels.map(c => [c, [number(c + "Low"), number(c + "High")]])),
@@ -164,8 +210,8 @@
     return response;
   }
 
-  async function loadSource(group, channel, [low, high]) {
-    const params = new URLSearchParams({group, channel, low, high});
+  async function loadSource(group, channel, index, [low, high]) {
+    const params = new URLSearchParams({group, channel, index, low, high});
     const response = await request("/image?" + params);
     const bitmap = await createImageBitmap(await response.blob());
     const canvas = document.createElement("canvas");
@@ -218,21 +264,30 @@
   async function refresh({center = false, focus = center} = {}) {
     const token = ++imageRequest;
     const config = settings();
+    const present = channels.filter(c => (groupFiles[config.group]?.[c]?.length || 0) > 0);
     sources = null;
-    for (const panel of panels) byId(panel).hidden = true;
+    for (const panel of panels) {
+      byId(panel).hidden = true;
+      byId(panel + "Empty").hidden = true;
+    }
     byId("preview").hidden = true;
     byId("export").disabled = true;
+    if (!present.length) {
+      for (const panel of panels) byId(panel + "Empty").hidden = false;
+      status("表示できる画像がありません。", true);
+      return;
+    }
     status("TIFF を読み込み中…");
     try {
-      const entries = await Promise.all(channels.map(async c => [
-        c, await loadSource(config.group, c, config.levels[c]),
+      const entries = await Promise.all(present.map(async c => [
+        c, await loadSource(config.group, c, selectedIndices[c] || 0, config.levels[c]),
       ]));
       if (token !== imageRequest) return;
       sources = Object.fromEntries(entries);
       adjusted.clear();
       if (center) {
-        const maxWidth = Math.min(...channels.map(c => sources[c].width));
-        const maxHeight = Math.min(...channels.map(c => sources[c].height));
+        const maxWidth = Math.min(...present.map(c => sources[c].width));
+        const maxHeight = Math.min(...present.map(c => sources[c].height));
         byId("width").value = Math.min(number("width") || 160, maxWidth);
         byId("height").value = Math.min(number("height") || 160, maxHeight);
         byId("x").value = Math.floor((maxWidth - number("width")) / 2);
@@ -248,8 +303,9 @@
 
   function paint(context, panel, config, originX, originY, overlay = false) {
     const names = panel === "merge" ? ["red", "green"] : [panel];
-    if (overlay) names.push("red", "green");
+    if (overlay) names.push(...["red", "green"].filter(c => Boolean(sources?.[c])));
     for (const [index, name] of names.entries()) {
+      if (!sources?.[name]) continue;
       const [dx, dy] = config.offsets[name] || [0, 0];
       if (!Number.isInteger(dx) || !Number.isInteger(dy)) continue;
       context.globalCompositeOperation = index ? "lighter" : "source-over";
@@ -261,15 +317,17 @@
   }
 
   function setViewOrigin(x, y) {
-    if (!sources) return;
-    const {width, height} = sources.dic;
+    const ref = referenceSource();
+    if (!ref) return;
+    const {width, height} = ref;
     view.x = Math.max(0, Math.min(width - width / view.zoom, x));
     view.y = Math.max(0, Math.min(height - height / view.zoom, y));
   }
 
   function centerViewOnRoi() {
-    if (!sources) return;
-    const {width, height} = sources.dic;
+    const ref = referenceSource();
+    if (!ref) return;
+    const {width, height} = ref;
     const [x, y, roiWidth, roiHeight] = settings().roi;
     const centerX = Number.isFinite(x + roiWidth) && roiWidth > 0 ? x + roiWidth / 2 : width / 2;
     const centerY = Number.isFinite(y + roiHeight) && roiHeight > 0 ? y + roiHeight / 2 : height / 2;
@@ -283,21 +341,28 @@
   }
 
   function draw(updatePreview = true) {
-    if (!sources) return;
+    const ref = referenceSource();
+    if (!ref) return;
     const config = settings();
     const [x, y, width, height] = config.roi;
+    const present = channels.filter(c => Boolean(sources[c]));
+    const hasAllChannels = present.length === channels.length;
     const validRoi = config.roi.every(Number.isInteger) && width > 0 && height > 0;
-    const inBounds = validRoi && channels.every(c => {
+    const inBounds = validRoi && present.every(c => {
       const [dx, dy] = config.offsets[c] || [0, 0];
       return [dx, dy].every(Number.isInteger) &&
         x >= dx && y >= dy && x + width <= dx + sources[c].width &&
         y + height <= dy + sources[c].height;
     });
     for (const panel of panels) {
+      const hasImage = panel === "merge" ? Boolean(sources.red && sources.green) : Boolean(sources[panel]);
       const canvas = byId(panel);
-      canvas.hidden = false;
-      if (canvas.width !== sources.dic.width) canvas.width = sources.dic.width;
-      if (canvas.height !== sources.dic.height) canvas.height = sources.dic.height;
+      const empty = byId(panel + "Empty");
+      canvas.hidden = !hasImage;
+      empty.hidden = hasImage;
+      if (!hasImage) continue;
+      if (canvas.width !== ref.width) canvas.width = ref.width;
+      if (canvas.height !== ref.height) canvas.height = ref.height;
       const context = canvas.getContext("2d");
       context.clearRect(0, 0, canvas.width, canvas.height);
       context.save();
@@ -314,6 +379,13 @@
     }
     if (!updatePreview) return;
     const preview = byId("preview");
+    if (!hasAllChannels) {
+      preview.hidden = true;
+      byId("export").disabled = true;
+      const missing = channels.filter(c => !sources[c]).map(c => labels[c]);
+      status(`画像なし（${missing.join("・")}）のため書き出しできません。`);
+      return;
+    }
     preview.hidden = !inBounds;
     byId("export").disabled = !inBounds;
     if (!inBounds) {
@@ -410,7 +482,12 @@
   }
 
   byId("group").addEventListener("change", () => {
+    const group = byId("group").value;
     clearCandidate();
+    selectedIndices = {dic: 0, red: 0, green: 0};
+    renderTabs(group);
+    updateSuggestButton(group);
+    byId("panelName").value = group.split("/").pop();
     for (const id of ["redX", "redY", "greenX", "greenY"]) byId(id).value = 0;
     refresh({center: true});
   });
@@ -428,7 +505,12 @@
     byId("suggest").disabled = true;
     clearCandidate();
     try {
-      const response = await request("/suggest?" + new URLSearchParams({group}));
+      const params = new URLSearchParams({
+        group,
+        red: selectedIndices.red || 0,
+        green: selectedIndices.green || 0,
+      });
+      const response = await request("/suggest?" + params);
       const {shift, score} = await response.json();
       if (settings().group !== group) return;
       const [dx, dy] = shift;
@@ -442,7 +524,7 @@
     } catch (error) {
       status(error.message, true);
     } finally {
-      byId("suggest").disabled = false;
+      updateSuggestButton(settings().group);
     }
   });
   byId("apply").addEventListener("click", () => {
@@ -468,6 +550,17 @@
         throw new Error("設定 JSON の形式、または撮影セットを確認してください。");
       }
       byId("group").value = recipe.group;
+      selectedIndices = {dic: 0, red: 0, green: 0};
+      for (const c of channels) {
+        const idx = (groupFiles[recipe.group]?.[c] || []).indexOf(recipe.sources?.[c]);
+        if (idx >= 0) selectedIndices[c] = idx;
+      }
+      renderTabs(recipe.group);
+      updateSuggestButton(recipe.group);
+      const fileStem = input.files[0].name.replace(/\.json$/i, "");
+      byId("panelName").value = typeof recipe.name === "string" && recipe.name.trim()
+        ? recipe.name.trim()
+        : (fileStem.startsWith("panel-") ? fileStem.slice(6) : recipe.group.split("/").pop());
       roiFields.forEach((field, i) => { byId(field).value = recipe.roi[i]; });
       for (const c of ["red", "green"]) {
         [byId(c + "X").value, byId(c + "Y").value] = recipe.offsets[c];
@@ -490,37 +583,67 @@
   });
 
   byId("export").addEventListener("click", async () => {
+    byId("export").disabled = true;
     try {
       const response = await request("/export", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify(settings()),
       });
-      const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = response.headers.get("Content-Disposition").match(/filename="([^"]+)"/)[1];
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const {saved} = await response.json();
+      status(`${saved}.png / .tif / .json を保存しました。`);
     } catch (error) {
       status(error.message, true);
+    } finally {
+      byId("export").disabled = byId("preview").hidden;
+    }
+  });
+
+  async function applyGroups({folder, groups}) {
+    if (folder) byId("currentFolder").textContent = folder;
+    groupFiles = groups || {};
+    const names = Object.keys(groupFiles);
+    byId("group").replaceChildren(...names.map(group => new Option(group, group)));
+    selectedIndices = {dic: 0, red: 0, green: 0};
+    clearCandidate();
+    for (const id of ["redX", "redY", "greenX", "greenY"]) byId(id).value = 0;
+    if (names.length) {
+      renderTabs(names[0]);
+      updateSuggestButton(names[0]);
+      byId("panelName").value = names[0].split("/").pop();
+      await refresh({center: true});
+    } else {
+      for (const c of channels) byId(c + "Tabs").replaceChildren();
+      byId("suggest").disabled = true;
+      sources = null;
+      for (const panel of panels) {
+        byId(panel).hidden = true;
+        byId(panel + "Empty").hidden = false;
+      }
+      byId("preview").hidden = true;
+      byId("export").disabled = true;
+      byId("panelName").value = "";
+      status("撮影セットが見つかりません。", true);
+    }
+  }
+
+  byId("selectFolder").addEventListener("click", async () => {
+    byId("selectFolder").disabled = true;
+    try {
+      const response = await request("/folder", {method: "POST"});
+      const data = await response.json();
+      if (!data.cancelled) await applyGroups(data);
+    } catch (error) {
+      status(error.message, true);
+    } finally {
+      byId("selectFolder").disabled = false;
     }
   });
 
   async function start() {
     try {
       const response = await request("/groups");
-      const {groups, skipped} = await response.json();
-      for (const group of groups) byId("group").add(new Option(group, group));
-      for (const [group, issues] of Object.entries(skipped)) {
-        const item = document.createElement("li");
-        item.textContent = `${group}（不足または重複: ${issues.join(", ")}）`;
-        byId("skipped").querySelector("ul").append(item);
-      }
-      byId("skipped").hidden = !Object.keys(skipped).length;
-      byId("suggest").disabled = !groups.length;
-      if (groups.length) await refresh({center: true});
-      else status("DIC・Red・Green の3枚が揃う撮影セットが見つかりません。", true);
+      await applyGroups(await response.json());
     } catch (error) {
       status(error.message, true);
     }
