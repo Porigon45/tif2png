@@ -1,6 +1,12 @@
 # 顕微鏡 TIFF から4枚組の図を作る
 
-Windows の PowerShell で実行します。
+GitHub Pages（または `tiff_panel_app.html` をブラウザで直接開く）でも、ローカルの Python でも同じ画面で使えます。
+
+### A. ブラウザ単体 / GitHub Pages で使う場合（Python 不要）
+1. GitHub Pages の URL（またはローカルの `tiff_panel_app.html`）をブラウザ（Chrome / Edge 推奨）で開きます。
+2. 画面上部の「フォルダを選択…」から撮影フォルダを選択します（Chrome / Edge では保存時に元のフォルダ内の `fig` フォルダへ直接書き出されます。その他のブラウザではダウンロード保存になります）。
+
+### B. Windows の PowerShell（Python）で実行する場合
 
 ```powershell
 cd C:\Users\porig\Documents\laboratory\codes

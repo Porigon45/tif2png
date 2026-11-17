@@ -162,7 +162,17 @@ def choose_folder(initial_dir: Path) -> Path | None:
 def handler_for(root: Path):
     current_root = root
     groups = discover(current_root)
+    app_dir = Path(__file__).resolve().parent
     html = Path(__file__).with_suffix(".html").read_bytes()
+    static_assets = {
+        f"/{name}": ((app_dir / name).read_bytes(), content_type)
+        for name, content_type in (
+            ("tiff_panel_app.css", "text/css; charset=utf-8"),
+            ("tiff_panel_app.js", "application/javascript; charset=utf-8"),
+            ("tiff_panel_standalone.js", "application/javascript; charset=utf-8"),
+        )
+        if (app_dir / name).is_file()
+    }
 
     class Handler(BaseHTTPRequestHandler):
         def reply(self, payload: bytes, content_type: str, status: int = 200):
@@ -180,8 +190,11 @@ def handler_for(root: Path):
             url = urlsplit(self.path)
             query = parse_qs(url.query)
             try:
-                if url.path == "/":
+                if url.path in ("/", "/tiff_panel_app.html"):
                     self.reply(html, "text/html; charset=utf-8")
+                elif url.path in static_assets:
+                    payload, content_type = static_assets[url.path]
+                    self.reply(payload, content_type)
                 elif url.path == "/groups":
                     self.json({"folder": str(current_root), "groups": serialize_groups(groups, current_root)})
                 elif url.path == "/image":
