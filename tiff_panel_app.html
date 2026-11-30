@@ -62,6 +62,10 @@
 </section>
 <section>
   <h2>書き出しプレビュー（横1列）</h2>
+  <div class="controls">
+    <label><input type="checkbox" id="scaleBar" checked> スケールバー（10 µm）</label>
+    <label>長さ <input id="scaleBarPx" type="number" min="1" value="50"> px</label>
+  </div>
   <canvas id="preview" aria-label="ラベルなしの4枚組プレビュー" hidden></canvas>
   <p id="status" role="status"></p>
   <div class="controls">

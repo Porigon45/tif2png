@@ -62,6 +62,109 @@ def read_channel(path: Path, channel: str, modified: int, size: int) -> np.ndarr
     return load_panel_channel(path, channel)
 
 
+@lru_cache(maxsize=9)
+def detect_scale_bar_10um_px(path: Path, modified: int, size: int) -> int | None:
+    try:
+        with Image.open(path) as img:
+            tags = getattr(img, "tag_v2", {}) or {}
+            x_res = float(tags.get(282, 0.0) or 0.0)
+            res_unit = int(tags.get(296, 1) or 1)
+            text_parts = [str(v) for v in tags.values() if isinstance(v, str)]
+            desc = "\n".join(text_parts)
+    except Exception:
+        desc, x_res, res_unit = "", 0.0, 1
+
+    if desc:
+        ome = re.search(r'PhysicalSizeX\s*=\s*["\']([0-9.eE+-]+)["\']', desc, re.IGNORECASE)
+        if ome:
+            um_per_px = float(ome.group(1))
+            unit_m = re.search(r'PhysicalSizeXUnit\s*=\s*["\']([^"\']+)["\']', desc, re.IGNORECASE)
+            unit = (unit_m.group(1) if unit_m else "um").lower()
+            if unit == "nm":
+                um_per_px /= 1000.0
+            elif unit == "mm":
+                um_per_px *= 1000.0
+            elif unit == "m":
+                um_per_px *= 1e6
+            if 0.005 < um_per_px < 10.0:
+                return max(1, int(10.0 / um_per_px + 0.5))
+
+        ij_unit = re.search(r"\bunit\s*=\s*([^\r\n]+)", desc, re.IGNORECASE)
+        if ij_unit and x_res > 0:
+            u = ij_unit.group(1).strip().lower()
+            if u in ("um", "µm", "\u00b5m", "micron", "microns") or "00b5m" in u:
+                px = int(10.0 * x_res + 0.5)
+                if 2 <= px <= 2000:
+                    return px
+            elif u == "nm":
+                px = int(10000.0 * x_res + 0.5)
+                if 2 <= px <= 2000:
+                    return px
+
+        cal = re.search(
+            r"(?:MicrometerPerPixel|um/pixel|µm/pixel|um/px|µm/px|spatial-calibration-x|PixelSizeX|dCalibration)\s*[:=]\s*[\"']?([0-9.eE+-]+)",
+            desc,
+            re.IGNORECASE,
+        )
+        if cal:
+            um_per_px = float(cal.group(1))
+            if 0.005 < um_per_px < 10.0:
+                return max(1, int(10.0 / um_per_px + 0.5))
+
+        meter = re.search(r"MeterPerPixel\s*[:=]\s*[\"']?([0-9.eE+-]+)", desc, re.IGNORECASE)
+        if meter:
+            um_per_px = float(meter.group(1)) * 1e6
+            if 0.005 < um_per_px < 10.0:
+                return max(1, int(10.0 / um_per_px + 0.5))
+
+    if res_unit == 3 and x_res >= 2000:
+        px = int(x_res / 1000.0 + 0.5)
+        if 2 <= px <= 2000:
+            return px
+    elif res_unit == 2 and x_res >= 5080:
+        px = int(10.0 * x_res / 25400.0 + 0.5)
+        if 2 <= px <= 2000:
+            return px
+    elif res_unit == 1 and 0.2 <= x_res <= 200:
+        px = int(10.0 * x_res + 0.5)
+        if 2 <= px <= 2000:
+            return px
+
+    arr = read_channel(path, "dic", modified, size)
+    h, w = arr.shape
+    min_w, max_w = 12, w // 3
+    if max_w < min_w or h < 20:
+        return None
+    y_start = int(h * 0.78)
+    for is_white in (True, False):
+        mask = arr[y_start:] >= 0.98 if is_white else arr[y_start:] <= 0.01
+        active: dict[tuple[int, int], int] = {}
+        best_width = None
+        best_score = 0
+        for row in mask:
+            padded = np.concatenate([[False], row, [False]])
+            starts = np.flatnonzero(padded[1:] & ~padded[:-1])
+            ends = np.flatnonzero(~padded[1:] & padded[:-1])
+            current_runs = set()
+            for x0, x1 in zip(starts, ends):
+                run_w = int(x1 - x0)
+                if min_w <= run_w <= max_w and x0 > 2 and x1 < w - 2:
+                    key = (int(x0), run_w)
+                    current_runs.add(key)
+                    active[key] = active.get(key, 0) + 1
+            for key in list(active):
+                if key not in current_runs:
+                    run_h = active.pop(key)
+                    if 2 <= run_h <= 24:
+                        score = run_h * key[1]
+                        if score > best_score:
+                            best_score = score
+                            best_width = key[1]
+        if best_width:
+            return best_width
+    return None
+
+
 def load_channels(paths: dict) -> dict:
     channels = {}
     for name, path in paths.items():
@@ -93,6 +196,17 @@ def adjust_tone(pixels: np.ndarray, tone: list[int]) -> np.ndarray:
     return np.clip(lut, 0, 255).astype(np.uint8)[pixels]
 
 
+def scale_bar_rect(width: int, height: int, bar_px: int) -> tuple[int, int, int, int]:
+    bar_width = min(bar_px, max(1, width - 2))
+    bar_height = max(2, int(height * 0.025 + 0.5))
+    raw_margin = max(4, int(min(width, height) * 0.06 + 0.5))
+    margin_x = min(raw_margin, (width - bar_width) // 2)
+    margin_y = min(raw_margin, (height - bar_height) // 2)
+    x = max(0, width - max(0, margin_x) - bar_width)
+    y = max(0, height - max(0, margin_y) - bar_height)
+    return x, y, bar_width, bar_height
+
+
 def render_panel(channels: dict, recipe: dict) -> Image.Image:
     x, y, width, height = integer_list(recipe["roi"], 4)
     if width <= 0 or height <= 0:
@@ -110,8 +224,16 @@ def render_panel(channels: dict, recipe: dict) -> Image.Image:
     dic, red, green = (adjust_tone(crops[name], tones.get(name, DEFAULT_TONE)) for name in CHANNELS)
     merge_tone = tones.get("merge", DEFAULT_TONE)
     zero = np.zeros_like(dic)
+    dic_tile = np.stack([dic, dic, dic], axis=-1)
+    scale_bar = recipe.get("scale_bar")
+    if isinstance(scale_bar, dict) and scale_bar.get("enabled"):
+        bar_px = scale_bar.get("px")
+        if type(bar_px) is not int or bar_px <= 0:
+            raise ValueError("スケールバーの長さ（px）は正の整数で指定してください。")
+        bx, by, bw, bh = scale_bar_rect(width, height, bar_px)
+        dic_tile[by : by + bh, bx : bx + bw] = [255, 255, 0]
     tiles = [
-        np.stack([dic, dic, dic], axis=-1),
+        dic_tile,
         np.stack([red, zero, zero], axis=-1),
         np.stack([zero, green, zero], axis=-1),
         np.stack([adjust_tone(red, merge_tone), adjust_tone(green, merge_tone), zero], axis=-1),
@@ -175,11 +297,19 @@ def handler_for(root: Path):
     }
 
     class Handler(BaseHTTPRequestHandler):
-        def reply(self, payload: bytes, content_type: str, status: int = 200):
+        def reply(
+            self,
+            payload: bytes,
+            content_type: str,
+            status: int = 200,
+            headers: dict[str, str] | None = None,
+        ):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(payload)
 
@@ -203,10 +333,12 @@ def handler_for(root: Path):
                     path = resolve_channel_path(groups, group, name, index)
                     stat = path.stat()
                     arr = read_channel(path, name, stat.st_mtime_ns, stat.st_size)
+                    scale_px = detect_scale_bar_10um_px(path, stat.st_mtime_ns, stat.st_size)
                     pixels = display_pixels(arr, [int(query["low"][0]), int(query["high"][0])])
                     output = io.BytesIO()
                     Image.fromarray(pixels).save(output, format="PNG")
-                    self.reply(output.getvalue(), "image/png")
+                    extra_headers = {"X-Scale-Bar-10um-Px": str(scale_px)} if scale_px else None
+                    self.reply(output.getvalue(), "image/png", headers=extra_headers)
                 elif url.path == "/suggest":
                     group = query["group"][0]
                     red_idx = int(query.get("red", ["0"])[0])
@@ -264,6 +396,9 @@ def handler_for(root: Path):
                 tones = request.get("tones", {})
                 if not isinstance(tones, dict):
                     raise ValueError("明るさ・コントラストの設定が不正です。")
+                scale_bar = request.get("scale_bar")
+                if not isinstance(scale_bar, dict):
+                    scale_bar = {"enabled": False, "px": 50}
                 recipe = {
                     "version": 2,
                     "group": group,
@@ -273,6 +408,10 @@ def handler_for(root: Path):
                     "offsets": request["offsets"],
                     "levels": request["levels"],
                     "tones": {ch: tones.get(ch, DEFAULT_TONE) for ch in PANELS},
+                    "scale_bar": {
+                        "enabled": bool(scale_bar.get("enabled")),
+                        "px": scale_bar.get("px", 50),
+                    },
                 }
                 panel = render_panel(load_channels(paths), recipe)
                 fig_dir = paths["dic"].parent / "fig"

@@ -162,17 +162,26 @@ async function decodeTiffChannel(buffer, channel) {
     const size = (typeSizes[type] || 1) * count;
     const valOffset = size <= 4 ? entryOffset + 8 : view.getUint32(entryOffset + 8, le);
     const values = [];
-    for (let k = 0; k < count; k++) {
-      const pos = valOffset + k * (typeSizes[type] || 1);
-      if (type === 1 || type === 7) values.push(view.getUint8(pos));
-      else if (type === 3) values.push(view.getUint16(pos, le));
-      else if (type === 4) values.push(view.getUint32(pos, le));
-      else if (type === 5) values.push(view.getUint32(pos, le) / (view.getUint32(pos + 4, le) || 1));
-      else if (type === 6) values.push(view.getInt8(pos));
-      else if (type === 8) values.push(view.getInt16(pos, le));
-      else if (type === 9) values.push(view.getInt32(pos, le));
-      else if (type === 11) values.push(view.getFloat32(pos, le));
-      else if (type === 12) values.push(view.getFloat64(pos, le));
+    if (type === 2) {
+      const bytes = new Uint8Array(buffer, valOffset, Math.max(0, count));
+      let str = "";
+      for (let k = 0; k < bytes.length; k++) {
+        if (bytes[k] !== 0) str += String.fromCharCode(bytes[k]);
+      }
+      values.push(str);
+    } else {
+      for (let k = 0; k < count; k++) {
+        const pos = valOffset + k * (typeSizes[type] || 1);
+        if (type === 1 || type === 7) values.push(view.getUint8(pos));
+        else if (type === 3) values.push(view.getUint16(pos, le));
+        else if (type === 4) values.push(view.getUint32(pos, le));
+        else if (type === 5) values.push(view.getUint32(pos, le) / (view.getUint32(pos + 4, le) || 1));
+        else if (type === 6) values.push(view.getInt8(pos));
+        else if (type === 8) values.push(view.getInt16(pos, le));
+        else if (type === 9) values.push(view.getInt32(pos, le));
+        else if (type === 11) values.push(view.getFloat32(pos, le));
+        else if (type === 12) values.push(view.getFloat64(pos, le));
+      }
     }
     tags[tag] = values;
   }
@@ -287,7 +296,116 @@ async function decodeTiffChannel(buffer, channel) {
     }
     out[i] = Number.isFinite(val) ? Math.max(0, Math.min(1, val)) : 0;
   }
-  return {width, height, data: out};
+  const scaleBar10umPx = detectScaleBarFromTags(tags) || detectBakedScaleBarPx(out, width, height);
+  return {width, height, data: out, scaleBar10umPx};
+}
+
+function detectScaleBarFromTags(tags) {
+  const xRes = tags[282]?.[0] || 0;
+  const resUnit = tags[296]?.[0] || 1;
+  const textParts = [];
+  for (const [tag, val] of Object.entries(tags)) {
+    if (typeof val?.[0] === "string") textParts.push(val[0]);
+  }
+  const desc = textParts.join("\n");
+
+  if (desc) {
+    const omeMatch = /PhysicalSizeX\s*=\s*["']([0-9.eE+-]+)["']/i.exec(desc);
+    if (omeMatch) {
+      let umPerPx = parseFloat(omeMatch[1]);
+      const unitMatch = /PhysicalSizeXUnit\s*=\s*["']([^"']+)["']/i.exec(desc);
+      const unit = (unitMatch?.[1] || "um").toLowerCase();
+      if (unit === "nm") umPerPx /= 1000;
+      else if (unit === "mm") umPerPx *= 1000;
+      else if (unit === "m") umPerPx *= 1e6;
+      if (umPerPx > 0.005 && umPerPx < 10) return Math.max(1, Math.round(10 / umPerPx));
+    }
+
+    const ijUnitMatch = /\bunit\s*=\s*([^\r\n]+)/i.exec(desc);
+    if (ijUnitMatch && xRes > 0) {
+      const u = ijUnitMatch[1].trim().toLowerCase();
+      if (["um", "µm", "\u00b5m", "micron", "microns"].includes(u) || u.includes("00b5m")) {
+        const px = Math.round(10 * xRes);
+        if (px >= 2 && px <= 2000) return px;
+      } else if (u === "nm") {
+        const px = Math.round(10000 * xRes);
+        if (px >= 2 && px <= 2000) return px;
+      }
+    }
+
+    const calMatch = /(?:MicrometerPerPixel|um\/pixel|µm\/pixel|um\/px|µm\/px|spatial-calibration-x|PixelSizeX|dCalibration)\s*[:=]\s*["']?([0-9.eE+-]+)/i.exec(desc);
+    if (calMatch) {
+      const umPerPx = parseFloat(calMatch[1]);
+      if (umPerPx > 0.005 && umPerPx < 10) return Math.max(1, Math.round(10 / umPerPx));
+    }
+
+    const meterMatch = /(?:MeterPerPixel)\s*[:=]\s*["']?([0-9.eE+-]+)/i.exec(desc);
+    if (meterMatch) {
+      const umPerPx = parseFloat(meterMatch[1]) * 1e6;
+      if (umPerPx > 0.005 && umPerPx < 10) return Math.max(1, Math.round(10 / umPerPx));
+    }
+  }
+
+  if (resUnit === 3 && xRes >= 2000) {
+    const px = Math.round(xRes / 1000);
+    if (px >= 2 && px <= 2000) return px;
+  } else if (resUnit === 2 && xRes >= 5080) {
+    const px = Math.round((10 * xRes) / 25400);
+    if (px >= 2 && px <= 2000) return px;
+  } else if (resUnit === 1 && xRes >= 0.2 && xRes <= 200) {
+    const px = Math.round(10 * xRes);
+    if (px >= 2 && px <= 2000) return px;
+  }
+  return null;
+}
+
+function detectBakedScaleBarPx(data, width, height) {
+  const minW = 12, maxW = Math.floor(width / 3);
+  if (maxW < minW || height < 20) return null;
+  const yStart = Math.floor(height * 0.78);
+
+  for (const isWhite of [true, false]) {
+    const matchPixel = v => (isWhite ? v >= 0.98 : v <= 0.01);
+    const active = new Map();
+    let bestWidth = null;
+    let bestScore = 0;
+
+    for (let y = yStart; y < height; y++) {
+      const rowOffset = y * width;
+      const currentRuns = new Set();
+      let x = 0;
+      while (x < width) {
+        if (!matchPixel(data[rowOffset + x])) {
+          x++;
+          continue;
+        }
+        const x0 = x;
+        while (x < width && matchPixel(data[rowOffset + x])) x++;
+        const runW = x - x0;
+        if (runW >= minW && runW <= maxW && x0 > 2 && x < width - 2) {
+          const key = `${x0}:${runW}`;
+          currentRuns.add(key);
+          active.set(key, (active.get(key) || 0) + 1);
+        }
+      }
+      for (const [key, runH] of active.entries()) {
+        if (!currentRuns.has(key)) {
+          active.delete(key);
+          if (runH >= 2 && runH <= 24) {
+            const [, wStr] = key.split(":");
+            const w = Number(wStr);
+            const score = runH * w;
+            if (score > bestScore) {
+              bestScore = score;
+              bestWidth = w;
+            }
+          }
+        }
+      }
+    }
+    if (bestWidth) return bestWidth;
+  }
+  return null;
 }
 
 async function loadLocalChannel(groupFiles, group, channel, index) {
@@ -311,8 +429,9 @@ async function loadLocalSourceImageData(groupFiles, group, channel, index, [low,
   if (!Number.isInteger(low) || !Number.isInteger(high) || !(0 <= low && low < high && high <= 1000)) {
     throw new Error("表示範囲は 0 ≤ Black < White ≤ 1000 です。");
   }
-  const {width, height, data} = await loadLocalChannel(groupFiles, group, channel, index);
+  const {width, height, data, scaleBar10umPx} = await loadLocalChannel(groupFiles, group, channel, index);
   const imageData = new ImageData(width, height);
+  imageData.scaleBar10umPx = scaleBar10umPx;
   const out = imageData.data;
   const scale = 1 / (high - low);
   for (let i = 0; i < data.length; i++) {
@@ -738,6 +857,7 @@ async function exportPanelLocal({config, groupFiles, channels, panels, defaultTo
     offsets: config.offsets,
     levels: config.levels,
     tones: Object.fromEntries(panels.map(ch => [ch, config.tones?.[ch] || defaultTone])),
+    scale_bar: config.scale_bar,
   };
   const pngBlob = await new Promise((resolve, reject) => {
     previewCanvas.toBlob(

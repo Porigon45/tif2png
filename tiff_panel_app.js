@@ -80,7 +80,20 @@ function settings() {
     offsets: {red: [number("redX"), number("redY")], green: [number("greenX"), number("greenY")]},
     levels: Object.fromEntries(channels.map(c => [c, [number(c + "Low"), number(c + "High")]])),
     tones: Object.fromEntries(panels.map(c => [c, [number(c + "Brightness"), number(c + "Contrast")]])),
+    scale_bar: {enabled: byId("scaleBar").checked, px: number("scaleBarPx")},
   };
+}
+
+function scaleBarRect(width, height, barPx) {
+  if (!Number.isInteger(barPx) || barPx < 1) return null;
+  const barWidth = Math.min(barPx, Math.max(1, width - 2));
+  const barHeight = Math.max(2, Math.round(height * 0.025));
+  const rawMargin = Math.max(4, Math.round(Math.min(width, height) * 0.06));
+  const marginX = Math.min(rawMargin, Math.floor((width - barWidth) / 2));
+  const marginY = Math.min(rawMargin, Math.floor((height - barHeight) / 2));
+  const x = Math.max(0, width - Math.max(0, marginX) - barWidth);
+  const y = Math.max(0, height - Math.max(0, marginY) - barHeight);
+  return [x, y, barWidth, barHeight];
 }
 
 function status(message, error = false) {
@@ -104,6 +117,7 @@ async function loadSource(group, channel, index, [low, high]) {
   if (serverMode) {
     const params = new URLSearchParams({group, channel, index, low, high});
     const response = await request("/image?" + params);
+    const headerPx = Number(response.headers.get("x-scale-bar-10um-px") || 0);
     const bitmap = await createImageBitmap(await response.blob());
     const canvas = document.createElement("canvas");
     canvas.width = bitmap.width;
@@ -111,7 +125,9 @@ async function loadSource(group, channel, index, [low, high]) {
     const context = canvas.getContext("2d");
     context.drawImage(bitmap, 0, 0);
     bitmap.close();
-    return context.getImageData(0, 0, canvas.width, canvas.height);
+    const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
+    if (Number.isInteger(headerPx) && headerPx > 0) imageData.scaleBar10umPx = headerPx;
+    return imageData;
   }
   return loadLocalSourceImageData(groupFiles, group, channel, index, [low, high]);
 }
@@ -154,7 +170,7 @@ function tonedSource(name, tones, merge) {
   return canvas;
 }
 
-async function refresh({center = false, focus = center} = {}) {
+async function refresh({center = false, focus = center, autoScaleBar = center} = {}) {
   const token = ++imageRequest;
   const config = settings();
   const present = channels.filter(c => (groupFiles[config.group]?.[c]?.length || 0) > 0);
@@ -178,6 +194,10 @@ async function refresh({center = false, focus = center} = {}) {
     if (token !== imageRequest) return;
     sources = Object.fromEntries(entries);
     adjusted.clear();
+    if (autoScaleBar) {
+      const detectedPx = present.map(c => sources[c]?.scaleBar10umPx).find(v => Number.isInteger(v) && v > 0);
+      if (detectedPx) byId("scaleBarPx").value = detectedPx;
+    }
     if (center) {
       const maxWidth = Math.min(...present.map(c => sources[c].width));
       const maxHeight = Math.min(...present.map(c => sources[c].height));
@@ -285,6 +305,12 @@ function draw(updatePreview = true) {
     status("整数で指定し、枠全体を3チャネル共通の範囲内に置いてください。", true);
     return;
   }
+  if (config.scale_bar.enabled && (!Number.isInteger(config.scale_bar.px) || config.scale_bar.px < 1)) {
+    preview.hidden = true;
+    byId("export").disabled = true;
+    status("スケールバーの長さ（px）は正の整数で指定してください。", true);
+    return;
+  }
   preview.width = width * panels.length;
   preview.height = height;
   const context = preview.getContext("2d");
@@ -296,6 +322,13 @@ function draw(updatePreview = true) {
     paint(context, panel, config, index * width - x, -y);
     context.restore();
   });
+  if (config.scale_bar.enabled) {
+    const rect = scaleBarRect(width, height, config.scale_bar.px);
+    if (rect) {
+      context.fillStyle = "#ffff00";
+      context.fillRect(...rect);
+    }
+  }
   status(`各パネル ${width} × ${height} px、出力 ${preview.width} × ${height} px`);
 }
 
@@ -384,7 +417,7 @@ byId("group").addEventListener("change", () => {
   for (const id of ["redX", "redY", "greenX", "greenY"]) byId(id).value = 0;
   refresh({center: true});
 });
-for (const id of [...roiFields, "redX", "redY", "greenX", "greenY", "overlay"]) {
+for (const id of [...roiFields, "redX", "redY", "greenX", "greenY", "overlay", "scaleBar", "scaleBarPx"]) {
   byId(id).addEventListener("input", () => draw());
 }
 byId("levels").addEventListener("change", () => refresh());
@@ -475,8 +508,14 @@ byId("recipe").addEventListener("change", async event => {
       byId(c + "Brightness").value = byId(c + "BrightnessValue").value = brightness;
       byId(c + "Contrast").value = byId(c + "ContrastValue").value = contrast;
     }
+    if (recipe.scale_bar && typeof recipe.scale_bar === "object") {
+      byId("scaleBar").checked = Boolean(recipe.scale_bar.enabled);
+      if (Number.isInteger(recipe.scale_bar.px) && recipe.scale_bar.px > 0) {
+        byId("scaleBarPx").value = recipe.scale_bar.px;
+      }
+    }
     clearCandidate();
-    await refresh({focus: true});
+    await refresh({focus: true, autoScaleBar: !recipe.scale_bar});
   } catch (error) {
     status(error.message, true);
   } finally {
